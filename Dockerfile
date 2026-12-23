@@ -1,5 +1,5 @@
 #Stage 1
-FROM python:3.10 as builder
+FROM python:3.11 AS builder
 
 WORKDIR /app
 
@@ -7,11 +7,13 @@ RUN pip install --upgrade pip build
 
 COPY requirements.txt .
 
-RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+# CPU-only PyTorch keeps the CUDA libraries out of the image
+RUN pip wheel --no-cache-dir --wheel-dir /wheels \
+    --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
 
 # Stage 2
-FROM python:3.10-slim
+FROM python:3.11-slim
 
 WORKDIR /app
 

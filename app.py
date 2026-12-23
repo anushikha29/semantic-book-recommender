@@ -1,14 +1,23 @@
-import streamlit as st
+import logging
+from datetime import datetime
+from urllib.parse import quote_plus
+
+import gspread
 import pandas as pd
 import requests
+import streamlit as st
 from streamlit_lottie import st_lottie
-import gspread
-from oauth2client.service_account import ServiceAccountCredentials
-from datetime import datetime
-import os
-import json
 
-from semantic_recs import retrieve_semantic_recs
+from config import NO_COVER_PATH, get_google_credentials
+from semantic_recs import TONES, format_authors, get_categories, retrieve_semantic_recs
+
+logger = logging.getLogger(__name__)
+
+LOTTIE_URL = "https://lottie.host/944c515c-388b-488a-98d0-7698316553a2/rtwz5tnyH2.json"
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive.readonly",
+]
 
 
 # ---- custom css ----
@@ -35,14 +44,63 @@ def local_css():
 
 local_css()
 
-# ---- Lottie Loader Function ----
-def load_lottieurl(url:str):
-    r = requests.get(url)
-    if r.status_code != 200:
+# ---- Lottie Animation ----
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_lottieurl(url: str):
+    try:
+        response = requests.get(url, timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException:
+        logger.warning("Could not load the Lottie animation", exc_info=True)
         return None
-    return r.json()
 
-book_lottie = load_lottieurl("https://lottie.host/944c515c-388b-488a-98d0-7698316553a2/rtwz5tnyH2.json")
+
+def show_animation(key: str):
+    animation = load_lottieurl(LOTTIE_URL)
+    if animation:
+        st_lottie(animation, height=180, key=key)
+
+
+# ---- Fable Accounts ----
+def save_fable_account(account: str):
+    client = gspread.service_account_from_dict(get_google_credentials(), scopes=GOOGLE_SCOPES)
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    client.open("Fable user accounts").sheet1.append_row([timestamp, account])
+
+
+# ---- Results ----
+def show_results(results: pd.DataFrame):
+    if results.empty:
+        st.warning("No books matched your filters. Try a different tone or a broader description.")
+        return
+
+    st.success("✨ Here are your recommended books:")
+    for _, row in results.iterrows():
+        authors = format_authors(row["authors"])
+        description = row["description"]
+        with st.expander(f"📖 {row['title']} — *{authors}*"):
+            cols = st.columns([1, 3])
+            with cols[0]:
+                image = row["thumbnail"] if pd.notna(row["thumbnail"]) else str(NO_COVER_PATH)
+                st.image(image, width="stretch")
+            with cols[1]:
+                st.markdown(f"**📘 Title:** {row['title']}")
+                st.markdown(f"**✍️ Author(s):** {authors}")
+                st.markdown(f"**🏷️ Category:** {row['simple_categories']}")
+                st.markdown(f"**📖 Pages:** {int(row['num_pages'])}")
+                st.markdown(f"**⭐ Rating:** {row['average_rating']}/5")
+                st.markdown(f"**📅 Year:** {int(row['published_year'])}")
+                st.markdown(f"**📝 Description:** {description[:600]}{'...' if len(description) > 600 else ''}")
+                st.markdown(f"[🔗 View on Goodreads](https://www.goodreads.com/search?q={quote_plus(row['title'])})")
+
+    st.download_button(
+        label="📥 Download Recommendations as CSV",
+        data=results.to_csv(index=False).encode("utf-8"),
+        file_name="recommended_books.csv",
+        mime="text/csv",
+    )
+
 
 # ---- Sidebar Navigation ----
 st.sidebar.title("📚 Semantic Book Recommender")
@@ -54,7 +112,7 @@ st.sidebar.write("Made with ❤️ by Anushikha")
 # ---- Home Page ----
 if page == "Home":
     st.title("📚 Semantic Book Recommender")
-    st_lottie(book_lottie, height=180, key="book")
+    show_animation("book")
 
     st.write("Discover books based on **meaning, mood, and themes**, not just titles or authors.")
 
@@ -70,11 +128,11 @@ if page == "Home":
     with col2:
         category = st.selectbox(
             "🏷️ Category:",
-            ["All", "Fiction", "Non-Fiction", "Children's Nonfiction", "Children's Fiction"]
+            get_categories()
         )
         emotion = st.selectbox(
             "💫 Emotional Tone:",
-            ["All", "Happy", "Surprising", "Angry", "Suspenseful", "Sad", "Disturbing"]
+            TONES
         )
     top_k = st.slider(
         "📊 Recommendations:",
@@ -89,70 +147,32 @@ if page == "Home":
     st.markdown("---")
     center_button = st.columns([1, 2, 1])[1]
     with center_button:
-        find_rec = st.button("🚀 Find Recommendations", use_container_width=True)
+        find_rec = st.button("🚀 Find Recommendations", width="stretch")
 
     if find_rec:
-        if description.strip() == "":
+        st.session_state.pop("results", None)
+        if not description.strip():
             st.warning("Please enter a book description to get recommendations.")
         else:
             with st.spinner("🔍 Finding the best book recommendations for you..."):
                 try:
-                    results = retrieve_semantic_recs(
+                    st.session_state["results"] = retrieve_semantic_recs(
                         query=description,
-                        category=None if category == "All" else category,
-                        tone=None if emotion == "All" else emotion,
-                        final_top_k=top_k
+                        category=category,
+                        tone=emotion,
+                        final_top_k=top_k,
                     )
-                    st.success("✨ Here are your recommended books:")
+                except Exception:
+                    logger.exception("Recommendation search failed")
+                    st.error("❌ Something went wrong while searching. Please try again later.")
 
-                    for idx, row in results.iterrows():
-                        with st.expander(f"📖 {row['title']} — *{row['authors']}*"):
-                            cols = st.columns([1, 3])
-                            with cols[0]:
-                                image_url = row["thumbnail"] if pd.notna(row["thumbnail"]) else "https://via.placeholder.com/150"
-                                st.image(image_url, use_container_width=True)
-                            with cols[1]:
-                                st.markdown(f"**📘 Title:** {row['title']}")
-                                st.markdown(f"**✍️ Author(s):** {row['authors']}")
-                                st.markdown(f"**🏷️ Category:** {row['simple_categories']}")
-                                st.markdown(f"**📖 Pages:** {int(row['num_pages']) if pd.notna(row['num_pages']) else 'N/A'}")
-                                st.markdown(f"**⭐ Rating:** {row['average_rating']}/5")
-                                st.markdown(f"**📅 Year:** {int(row['published_year']) if pd.notna(row['published_year']) else 'N/A'}")
-                                if pd.notna(row['description']):
-                                    st.markdown(f"**📝 Description:** {row['description'][:600]}{'...' if len(row['description']) > 600 else ''}")
-                                else:
-                                    st.markdown("_No description available._")
-                                st.markdown(f"[🔗 View on Goodreads](https://www.goodreads.com/search?q={row['title'].replace(' ', '+')})")
-
-                    csv = results.to_csv(index=False).encode('utf-8')
-                    st.download_button(
-                        label="📥 Download Recommendations as CSV",
-                        data=csv,
-                        file_name='recommended_books.csv',
-                        mime='text/csv',
-                    )
-                except Exception as e:
-                    st.error(f"❌ An error occurred: {e}")
+    if "results" in st.session_state:
+        show_results(st.session_state["results"])
 
 # ---- About Page ----
 elif page == "About":
-
-    # google_creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
-    # google_creds = json.loads(google_creds_json)
-
-    google_creds = st.secrets["google"]
-
-    scope = ["https://spreadsheets.google.com/feeds",'https://www.googleapis.com/auth/spreadsheets',
-         "https://www.googleapis.com/auth/drive.file","https://www.googleapis.com/auth/drive"]
-
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(google_creds, scope)
-    client = gspread.authorize(creds)
-
-
-    sheet = client.open("Fable user accounts").sheet1
-    
     st.title("📖 About Semantic Book Recommender")
-    st_lottie(book_lottie, height=180, key="about")
+    show_animation("about")
 
     st.markdown("""
 Welcome to **Semantic Book Recommender**, an intelligent tool designed to help you discover books based on **meaning, mood, and themes** and built straight from the heart of an avid reader 💛
@@ -183,10 +203,13 @@ If you're on **Fable**, let’s share recommendations, join book clubs, and read
     user_fable = st.text_input("Your Fable username or profile link:")
 
     if st.button("📬 Submit"):
-        if user_fable.strip() != "":
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            sheet.append_row([timestamp, user_fable])
-            st.success(f"📩 Thanks! I’ll check out **{user_fable}** and connect with you on Fable soon 💌")
+        if user_fable.strip():
+            try:
+                save_fable_account(user_fable.strip())
+                st.success(f"📩 Thanks! I’ll check out **{user_fable}** and connect with you on Fable soon 💌")
+            except Exception:
+                logger.exception("Saving the Fable account failed")
+                st.error("❌ Your account could not be saved. Please try again later.")
         else:
             st.warning("Please enter your Fable username or link before submitting.")
 

@@ -1,122 +1,121 @@
+from functools import lru_cache
+
 import pandas as pd
-import numpy as np
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_qdrant import QdrantVectorStore
+from qdrant_client import models
 
-from langchain_community.document_loaders import TextLoader # raw text will get converted into a format that langchain can work with
-from langchain_text_splitters import CharacterTextSplitter #will split all the descriptions into meaningful chunks
-from langchain_community.embeddings import HuggingFaceEmbeddings #converting the chunks into document embeddings
-from langchain_qdrant import QdrantVectorStore #storing them in a vector database
-from dotenv import load_dotenv
-import streamlit as st
-import os
+from config import (
+    BOOKS_PATH,
+    COLLECTION_NAME,
+    EMBEDDING_MODEL,
+    NO_COVER_PATH,
+    get_qdrant_settings,
+)
 
-tone_mapping = {
+TONE_COLUMNS = {
     "Happy": "joy",
     "Surprising": "surprise",
     "Angry": "anger",
     "Suspenseful": "fear",
     "Sad": "sadness",
-    "Disturbing": "digust"
+    "Disturbing": "disgust",
 }
+TONES = ["All", *TONE_COLUMNS]
+
+MIN_TONE_SCORE = 0.5
+TONE_WEIGHT = 0.5
 
 
-# load_dotenv()
-# qdrant_api_key = os.environ.get("QDRANT_API_KEY")
-# qdrant_url = os.environ.get("QDRANT_URL")
+@lru_cache(maxsize=1)
+def load_books() -> pd.DataFrame:
+    books = pd.read_csv(BOOKS_PATH)
+    books["authors"] = books["authors"].fillna("Unknown author")
+    books["large_thumbnail"] = (books["thumbnail"] + "&fife=w800").fillna(str(NO_COVER_PATH))
+    return books
 
-qdrant_api_key = st.secrets["qdrant"]["API_KEY"]
-qdrant_url = st.secrets["qdrant"]["URL"]
+
+@lru_cache(maxsize=1)
+def get_embeddings() -> HuggingFaceEmbeddings:
+    return HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
 
 
-huggingface_embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+@lru_cache(maxsize=1)
+def get_vector_store() -> QdrantVectorStore:
+    return QdrantVectorStore.from_existing_collection(
+        collection_name=COLLECTION_NAME,
+        embedding=get_embeddings(),
+        timeout=30,
+        **get_qdrant_settings(),
+    )
 
-books= pd.read_csv("books_with_emotions.csv")
 
-books["large_thumbnail"] = books["thumbnail"] + "&fife=w800"
+def get_categories() -> list[str]:
+    return ["All", *sorted(load_books()["simple_categories"].unique())]
 
-books["large_thumbnail"] = books["thumbnail"].fillna("").apply(
-    lambda x: x + "&fife=w800" if x.strip() != "" else "no-cover-found.jpg"
-)
-
-#raw_documents = TextLoader("tagged_description.txt").load()
-#text_splitter = CharacterTextSplitter(chunk_size=0, chunk_overlap=0, separator="\n")
-#documents = text_splitter.split_documents(raw_documents)
-
-db_books = QdrantVectorStore.from_existing_collection(
-    collection_name="semantic-book-recommender",
-    embedding=huggingface_embeddings,
-    url=qdrant_url,
-    api_key=qdrant_api_key,
-)
 
 def retrieve_semantic_recs(
     query: str,
-    category: str = None,
-    tone: str = None,
+    category: str = "All",
+    tone: str = "All",
     initial_top_k: int = 150,
     final_top_k: int = 50,
 ) -> pd.DataFrame:
+    """Return the best matching books, most relevant first.
+
+    The category is filtered inside Qdrant. A tone keeps only books that express
+    it clearly, then ranks them by a blend of similarity and tone strength.
     """
-    Retrieves semantic book recommendations, with optional filtering and sorting.
-    """
-    if not query or not isinstance(query, str) or query.strip() == "":
-        return pd.DataFrame()
-    
-    recs = db_books.similarity_search(query, k=initial_top_k)
+    books = load_books()
+    if not query.strip():
+        return books.head(0)
 
-    if not recs:
-        st.warning("No semantic matches found for your query. Try a broader query.")
-        return pd.DataFrame()
-
-    
-    books_list = [int(rec.page_content.strip('"').split()[0]) for rec in recs]
-    book_recs = books[books["isbn13"].isin(books_list)]
-
-    if category and category != "All":
-        book_recs = book_recs[book_recs["simple_categories"] == category]
-
-    if tone and tone != "All":
-        emotion_column = tone_mapping.get(tone)
-        if emotion_column and emotion_column in book_recs.columns:
-            book_recs = book_recs[book_recs[emotion_column] > 0]
-            book_recs = book_recs.sort_values(by=emotion_column, ascending=False)
-
-
-    book_recs = book_recs.head(final_top_k)
-
-    if book_recs.empty:
-        st.warning(
-            "No books matched your specific filters. Showing top semantic matches instead."
+    category_filter = None
+    if category != "All":
+        category_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="metadata.simple_categories",
+                    match=models.MatchValue(value=category),
+                )
+            ]
         )
-        book_recs = books[books["isbn13"].isin(books_list)].head(final_top_k)
 
-    return book_recs
+    matches = get_vector_store().similarity_search_with_score(
+        query, k=initial_top_k, filter=category_filter
+    )
+    scores = pd.DataFrame(
+        [(doc.metadata["isbn13"], score) for doc, score in matches],
+        columns=["isbn13", "similarity"],
+    ).astype({"isbn13": "int64", "similarity": "float64"})
+    recs = scores.merge(books, on="isbn13")
 
-def recommend_books(
-        query: str,
-        category: str,
-        tone: str
-):
-    recommendations = retrieve_semantic_recs(query, category, tone)
+    rank = recs["similarity"]
+    if tone != "All":
+        tone_score = recs[TONE_COLUMNS[tone]]
+        spread = rank.max() - rank.min()
+        relevance = (rank - rank.min()) / spread if spread else 1.0
+        rank = (1 - TONE_WEIGHT) * relevance + TONE_WEIGHT * tone_score
+        recs = recs[tone_score >= MIN_TONE_SCORE]
+
+    order = rank.loc[recs.index].sort_values(ascending=False, kind="stable").index
+    return recs.loc[order].head(final_top_k).reset_index(drop=True)
+
+
+def format_authors(authors: str) -> str:
+    names = authors.split(";")
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return " and ".join(names)
+    return f"{', '.join(names[:-1])}, and {names[-1]}"
+
+
+def recommend_books(query: str, category: str, tone: str) -> list[tuple[str, str]]:
+    """Return (cover, caption) pairs for the Gradio gallery."""
     results = []
-
-    for _, row in recommendations.iterrows():
-        description = row["description"]
-        truncated_desc_split = description.split()
-
-        truncated_description = " ".join(truncated_desc_split[:30])+ "..."
-
-        authors_split = row["authors"].split('"')
-        if len(authors_split) ==2:
-            authors_str = f"{authors_split[0]} and {authors_split[1]}"
-        elif len(authors_split) >2:
-            authors_str = f"{', '.join(authors_split[:-1])}, and {authors_split[-1]}"
-        else:
-            authors_str = row["authors"]
-
-
-        caption = f"{row['title']} by {authors_str}: {truncated_description}"
+    for _, row in retrieve_semantic_recs(query, category, tone).iterrows():
+        summary = " ".join(row["description"].split()[:30])
+        caption = f"{row['title']} by {format_authors(row['authors'])}: {summary}..."
         results.append((row["large_thumbnail"], caption))
     return results
-
-categories = ["All"] + sorted(books["simple_categories"].unique())
-tones = ["All"] + ["Happy", "Surprising", "Angry", "Suspenseful", "Sad", "Disturbing"]

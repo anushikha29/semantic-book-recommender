@@ -1,33 +1,39 @@
-import os
-from dotenv import load_dotenv
-import streamlit as st
-from langchain_community.document_loaders import TextLoader
-from langchain_text_splitters import CharacterTextSplitter
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Qdrant
+import pandas as pd
+from langchain_qdrant import QdrantVectorStore
+from qdrant_client import QdrantClient, models
 
-load_dotenv()
-qdrant_api_key = os.getenv("API_KEY")
-qdrant_url = os.getenv("URL")
-
-huggingface_embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+from config import COLLECTION_NAME, get_qdrant_settings
+from semantic_recs import get_embeddings, load_books
 
 
-# qdrant_api_key = st.secrets["qdrant"]["API_KEY"]
-# qdrant_url = st.secrets["qdrant"]["URL"]
+def build_text(book: pd.Series) -> str:
+    return f"{book['title_and_subtitle']} by {book['authors']}. {book['description']}"
 
-raw_documents = TextLoader("tagged_description.txt").load()
-text_splitter = CharacterTextSplitter(chunk_size=0, chunk_overlap=0, separator="\n")
-documents = text_splitter.split_documents(raw_documents)
 
-# Populate collection
-db_books = Qdrant.from_documents(
-    documents,
-    embedding=huggingface_embeddings,
-    url=qdrant_url,
-    api_key=qdrant_api_key,
-    collection_name="semantic-book-recommender",
-    timeout=120
-)
+def main() -> None:
+    books = load_books()
+    settings = get_qdrant_settings()
 
-print("qdrant collection populated successfully.")
+    # Using the ISBN as the point ID makes repeated runs update books, not duplicate them.
+    QdrantVectorStore.from_texts(
+        texts=books.apply(build_text, axis=1).tolist(),
+        metadatas=books[["isbn13", "simple_categories"]].to_dict("records"),
+        ids=books["isbn13"].tolist(),
+        embedding=get_embeddings(),
+        collection_name=COLLECTION_NAME,
+        timeout=120,
+        **settings,
+    )
+
+    # Qdrant Cloud can reject filters on fields without a payload index.
+    client = QdrantClient(timeout=120, **settings)
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="metadata.simple_categories",
+        field_schema=models.PayloadSchemaType.KEYWORD,
+    )
+    print(f"Indexed {client.count(COLLECTION_NAME).count} books in '{COLLECTION_NAME}'.")
+
+
+if __name__ == "__main__":
+    main()
